@@ -276,7 +276,8 @@ namespace realsense2_camera
         // Action server
         rclcpp_action::Server<cv_msgs::action::CameraCapturing>::SharedPtr _camera_capturing_action_server;
         std::atomic<bool> _action_running;
-        std::chrono::steady_clock::time_point _action_start_time;
+        // Gate for ImageRGBD (~/CV/Image). Streams keep running; only publishing is switched.
+        std::atomic<bool> _capturing{false};
 
         void setupCameraCapturingAction();
         rclcpp_action::GoalResponse handleCameraCapturingGoal(
@@ -309,8 +310,6 @@ namespace realsense2_camera
         void updateSensors();
         void startUpdatedSensors();
         void stopRequiredSensors();
-        void enableAllStreams();
-        void disableAllStreams();
         void publishServices();
         void startPublishers(const std::vector<rs2::stream_profile> &profiles, const RosSensor &sensor);
         void startRGBDPublisherIfNeeded();

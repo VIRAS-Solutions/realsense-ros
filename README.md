@@ -319,6 +319,8 @@ User can set the camera name and camera namespace, to distinguish between camera
 /camera/camera_capturing
 (ros2 action send_goal /camera/camera_capturing cv_msgs/action/CameraCapturing "{start_capture: true}")
 
+The streams start with the node and keep running. The action only switches publishing of `~/CV/Image` (ImageRGBD): on with the goal, off with the cancel.
+
 <hr>
 
 ## Parameters

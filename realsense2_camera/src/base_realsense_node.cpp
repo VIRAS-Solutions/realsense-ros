@@ -200,7 +200,8 @@ void BaseRealSenseNode::publishTopics()
         correlation_id);
 
     getParameters();
-    disableAllStreams();
+    // Streams start once with the launch parameters and keep running (#485).
+    // Toggling sensors per capture goal raced with the frame callbacks (SIGSEGV).
     setup();
     setupCameraCapturingAction();  // Initialize the action server for camera capturing
     unified_log_pub_ = _node.create_publisher<cv_msgs::msg::LogMessage>(
@@ -259,8 +260,8 @@ rclcpp_action::GoalResponse BaseRealSenseNode::handleCameraCapturingGoal(
         return rclcpp_action::GoalResponse::REJECT;
     }
     
-    // Prüfen ob bereits eine Action läuft
-    if (_action_running) {
+    // Prüfen ob bereits eine Action läuft (exchange: zwei gleichzeitige Goals können nicht beide durch)
+    if (_action_running.exchange(true)) {
         ROS_WARN("Goal rejected: Camera capturing already running. Use cancellation to stop current capturing.");
         logWarning(unified_logging::Category::OPERATIONAL_STATUS,
             "Goal Rejected",
@@ -268,6 +269,10 @@ rclcpp_action::GoalResponse BaseRealSenseNode::handleCameraCapturingGoal(
             correlation_id);
         return rclcpp_action::GoalResponse::REJECT;
     }
+
+    // Publizieren hier einschalten, nicht im Execute-Thread: ein früher Cancel
+    // kann sonst vom Thread wieder überschrieben werden.
+    _capturing = true;
     logInfo(unified_logging::Category::OPERATIONAL_STATUS,
         "Goal Accepted",
         "Camera capturing goal accepted and will be executed",
@@ -283,6 +288,9 @@ rclcpp_action::CancelResponse BaseRealSenseNode::handleCameraCapturingCancel(
     logInfo(unified_logging::Category::OPERATIONAL_STATUS,
         "Capture Cancel Request",
         "Camera capturing cancellation requested");
+    // Nur das Publizieren abschalten; die Sensoren laufen weiter. Der Platz ist
+    // sofort frei für den nächsten Goal, der alte Thread meldet nur noch canceled.
+    _capturing = false;
     _action_running = false;
     return rclcpp_action::CancelResponse::ACCEPT;
 }
@@ -291,66 +299,29 @@ void BaseRealSenseNode::executeCameraCapturingAction(
     std::shared_ptr<rclcpp_action::ServerGoalHandle<cv_msgs::action::CameraCapturing>> goal_handle)
 {
     auto correlation_id = generateCorrelationId();
-    const auto goal = goal_handle->get_goal();
     auto feedback = std::make_shared<cv_msgs::action::CameraCapturing::Feedback>();
     auto result = std::make_shared<cv_msgs::action::CameraCapturing::Result>();
     
-    ROS_INFO("Starting camera capturing - enabling sensors");
+    ROS_INFO("Camera capturing started - publishing ImageRGBD");
     logInfo(unified_logging::Category::OPERATIONAL_STATUS,
         "Capture Started",
         "Camera capturing action execution started",
         correlation_id);
     
     try {
-        enableAllStreams();  
-        updateSensors();    
-        
-        _action_running = true;
-        _action_start_time = std::chrono::steady_clock::now();
-
-        logInfo(unified_logging::Category::HARDWARE,
-            "Sensors Started",
-            "Camera sensors started successfully for capturing",
-            correlation_id);
-
-        ROS_INFO("Camera sensors started successfully - now publishing topics");
-        
-        // Feedback Loo
-        auto last_feedback_time = std::chrono::steady_clock::now();
+        const auto start_time = std::chrono::steady_clock::now();
+        auto last_feedback_time = start_time;
         const auto feedback_interval = std::chrono::seconds(1);
         
-        while (rclcpp::ok() && _action_running) {
-            
-            // Prüfe auf Cancellation
-            if (goal_handle->is_canceling()) {
-                ROS_INFO("Stopping camera sensors due to cancellation request");
-                logInfo(unified_logging::Category::OPERATIONAL_STATUS,
-                    "Capture Stopping",
-                    "Stopping camera capture due to cancellation",
-                    correlation_id);
-                
-                disableAllStreams(); 
-                updateSensors();     
-                
-                ROS_INFO("Waiting for hardware to settle...");
-                std::this_thread::sleep_for(std::chrono::seconds(2));
-                
-                _action_running = false;
-                result->success = true;
-                result->message = "Camera capturing cancelled successfully - sensors stopped cleanly";
-                logInfo(unified_logging::Category::OPERATIONAL_STATUS,
-                    "Capture Cancelled",
-                    "Camera capturing cancelled successfully",
-                    correlation_id);
-                goal_handle->canceled(result);
-                return;
-            }
-            
+        // Läuft bis zum Cancel. Der Cancel-Handler hat _capturing und
+        // _action_running bereits zurückgesetzt; hier nichts mehr anfassen,
+        // sonst überschreibt dieser Thread den Zustand eines neuen Goals.
+        while (rclcpp::ok() && !goal_handle->is_canceling()) {
             auto now = std::chrono::steady_clock::now();
             
             // Feedback senden
             if (now - last_feedback_time >= feedback_interval) {
-                auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - _action_start_time);
+                auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time);
                 feedback->uptime = elapsed.count() / 1000.0;
                 
                 goal_handle->publish_feedback(feedback);
@@ -360,38 +331,37 @@ void BaseRealSenseNode::executeCameraCapturingAction(
             
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
-        
-    } catch (const std::exception& e) {
-        ROS_ERROR_STREAM("Failed to start camera sensors: " << e.what());
-        logError(unified_logging::Category::SAFETY,
-            "Sensor Start Failed",
-            "Failed to start camera sensors: " + std::string(e.what()),
-            correlation_id);
-        
-        // Bei Fehler: Sensoren stoppen
-        try {
-            disableAllStreams();
-            updateSensors();
-        } catch (...) {
-            ROS_ERROR("Failed to stop sensors after error");
-            logError(unified_logging::Category::SAFETY,
-                "Critical Error",
-                "Failed to stop sensors after error condition",
+
+        if (goal_handle->is_canceling()) {
+            ROS_INFO("Camera capturing cancelled - ImageRGBD stopped, sensors keep running");
+            result->success = true;
+            result->message = "Camera capturing cancelled successfully";
+            logInfo(unified_logging::Category::OPERATIONAL_STATUS,
+                "Capture Cancelled",
+                "Camera capturing cancelled successfully",
                 correlation_id);
+            goal_handle->canceled(result);
+            return;
         }
         
+    } catch (const std::exception& e) {
+        ROS_ERROR_STREAM("Camera capturing failed: " << e.what());
+        logError(unified_logging::Category::SAFETY,
+            "Capture Failed",
+            "Camera capturing failed: " + std::string(e.what()),
+            correlation_id);
+        
+        _capturing = false;
         _action_running = false;
         result->success = false;
-        result->message = std::string("Failed to start sensors: ") + e.what();
+        result->message = std::string("Camera capturing failed: ") + e.what();
         goal_handle->abort(result);
         return;
     }
     
-    // Normale Beendigung
-    ROS_INFO("Camera capturing completed normally - stopping sensors");
-    disableAllStreams();
-    updateSensors();
-    
+    // Nur bei Shutdown (rclcpp::ok() == false)
+    ROS_INFO("Camera capturing completed - node shutting down");
+    _capturing = false;
     _action_running = false;
     result->success = true;
     result->message = "Camera capturing completed successfully";
@@ -401,70 +371,6 @@ void BaseRealSenseNode::executeCameraCapturingAction(
         "Camera capturing completed successfully",
         correlation_id);
 }
-
-
-void BaseRealSenseNode::enableAllStreams()
-{
-    ROS_INFO("Enabling camera streams (using existing launch parameters)");
-    logInfo(unified_logging::Category::HARDWARE,
-        "Enabling Streams",
-        "Enabling color and depth camera streams");    
-    _enable[COLOR] = true;
-    _enable[DEPTH] = true;
-    _enable[INFRA1] = false;
-    _enable[INFRA2] = false;
-    _enable[GYRO] = false;
-    _enable[ACCEL] = false;
-    
-    // Sync und RGBD Flags
-    _sync_frames = true;
-    _enable_rgbd = true;
-    _enable_rgbd_pose = true;
-    
-    if (_align_depth_filter) {
-        _is_align_depth_changed = true;
-    }
-
-    // Trigger Parameter Update für andere Module
-    {
-        std::lock_guard<std::mutex> lock_guard(_profile_changes_mutex);
-        _is_profile_changed = true;
-    }
-    _cv_mpc.notify_one();
-    
-    ROS_INFO("Camera streams enabled via internal flags");
-}
-
-void BaseRealSenseNode::disableAllStreams()
-{
-    ROS_INFO("Disabling camera streams");
-    logInfo(unified_logging::Category::HARDWARE,
-        "Disabling Streams",
-        "Disabling all camera streams");
-    
-    // Alle Streams deaktivieren
-    _enable[COLOR] = false;
-    _enable[DEPTH] = false;
-    _enable[INFRA1] = false;
-    _enable[INFRA2] = false;
-    _enable[GYRO] = false;
-    _enable[ACCEL] = false;
-    
-    // Sync und RGBD deaktivieren
-    _sync_frames = false;
-    _enable_rgbd = false;
-    _enable_rgbd_pose = false;
-
-    // Trigger Profile Change für sauberes Stoppen
-    {
-        std::lock_guard<std::mutex> lock_guard(_profile_changes_mutex);
-        _is_profile_changed = true;
-    }
-    _cv_mpc.notify_one();
-    
-    ROS_INFO("Camera streams disabled via internal flags");
-}
-
 
 
 void BaseRealSenseNode::initializeFormatsMaps()
@@ -809,11 +715,6 @@ void BaseRealSenseNode::imu_callback(rs2::frame frame)
 
 void BaseRealSenseNode::frame_callback(rs2::frame frame)
 {
-    // If action is running, we set the start time to the current time.
-    if (_action_running && _action_start_time == std::chrono::steady_clock::time_point{}) {
-        _action_start_time = std::chrono::steady_clock::now();
-    }
-    
     if (_synced_imu_publisher)
         _synced_imu_publisher->Pause();
     double frame_time = frame.get_timestamp();
@@ -912,7 +813,7 @@ void BaseRealSenseNode::frame_callback(rs2::frame frame)
                 
             }
 
-            if(_enable_rgbd_pose && original_color_frame)
+            if(_enable_rgbd_pose && _capturing && original_color_frame)
             {
                 auto color_format = original_color_frame.get_profile().format();
                 auto depth_format = original_depth_frame.get_profile().format();
