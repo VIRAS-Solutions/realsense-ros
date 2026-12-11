@@ -1317,7 +1317,7 @@ void BaseRealSenseNode::publishRGBD(
             return;
         }
 
-        msg->header.frame_id = "camera_rgbd_optical_frame";
+        msg->header.frame_id = OPTICAL_FRAME_ID(COLOR);   // depth is aligned to color
         msg->header.stamp = t;
 
         auto rgb_camera_info = _camera_info.at(COLOR);
@@ -1363,7 +1363,7 @@ void BaseRealSenseNode::publishRGBDWithPose(
             return;
         }
 
-        msg_pose->header.frame_id = "camera_rgbd_optical_frame";
+        msg_pose->header.frame_id = OPTICAL_FRAME_ID(COLOR);   // depth is aligned to color
         msg_pose->header.stamp = this->_node.get_clock()->now();
 
         auto rgb_camera_info = _camera_info.at(COLOR);
