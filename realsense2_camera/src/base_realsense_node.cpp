@@ -1388,7 +1388,10 @@ void BaseRealSenseNode::publishRGBDWithPose(
         }
         catch(const std::exception& e)
         {
-            ROS_DEBUG_STREAM("couldn't receivce transformation from panda_link0 to camera_link");
+            // record_pose stays empty; downstream nodes cannot transform without it
+            RCLCPP_WARN_THROTTLE(_logger, *this->_node.get_clock(), 5000,
+                                 "No TF panda_link0 -> camera_link, ImageRGBD published without record_pose: %s",
+                                 e.what());
         }
 
         cv_msgs::msg::ImageRGBD *msg_address = msg_pose.get();
